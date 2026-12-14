@@ -1,0 +1,187 @@
+"""Portfolio rebalancing.
+
+A Portfolio holds Positions (a Stock plus a number of shares) and a target
+allocation (ticker -> weight). Rebalancing turns the gap between what the
+portfolio holds and what the allocation asks for into buy and sell orders.
+
+Money rules for the whole module:
+- Every number is a Decimal. Ints are converted (they are exact); floats are
+  rejected, because Decimal(0.1) is 0.1000000000000000055..., not 0.1.
+- Arithmetic is exact or it fails loudly (see `_exact`).
+"""
+
+from collections.abc import Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from decimal import Decimal, Inexact, localcontext
+from enum import Enum
+from types import MappingProxyType
+
+
+@contextmanager
+def _exact() -> Iterator[None]:
+    """Run Decimal arithmetic that must not round silently.
+
+    Decimal rounds +, -, * and / to 28 significant digits by default, without
+    telling anyone. Inside this context any operation that would round raises
+    instead, so a result is either exact or an explicit ValueError.
+    """
+    with localcontext() as ctx:
+        ctx.traps[Inexact] = True
+        try:
+            yield
+        except Inexact as exc:
+            raise ValueError("inputs have too many digits to compute exactly") from exc
+
+
+def _to_decimal(name: str, value: Decimal | int) -> Decimal:
+    """Return value as a finite Decimal. Ints are exact, so they are converted;
+    floats (and anything else) are rejected, and so are NaN and Infinity."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        value = Decimal(value)
+    if not isinstance(value, Decimal):
+        raise TypeError(
+            f"{name} must be a Decimal built from a string, e.g. Decimal('10.5'); "
+            f"got {type(value).__name__}"
+        )
+    if not value.is_finite():
+        raise ValueError(f"{name} must be a finite number, got {value}")
+    return value
+
+
+def _check_ticker(ticker: str) -> None:
+    if not ticker:
+        raise ValueError("ticker must not be empty")
+
+
+@dataclass(frozen=True)
+class Stock:
+    """A tradable stock. Tickers are compared exactly: 'meta' is not 'META'."""
+
+    ticker: str
+    price: Decimal
+
+    def __post_init__(self) -> None:
+        _check_ticker(self.ticker)
+        # Frozen dataclass: object.__setattr__ is the way to store the converted value.
+        object.__setattr__(self, "price", _to_decimal("price", self.price))
+        # The price is a divisor when converting money into shares.
+        if self.price <= 0:
+            raise ValueError(f"price of {self.ticker} must be > 0, got {self.price}")
+
+    def current_price(self) -> Decimal:
+        """Last available price.
+
+        The Portfolio reads prices only through this method, so a live price
+        feed could replace the stored value without touching the rebalance.
+        """
+        return self.price
+
+
+@dataclass(frozen=True)
+class Position:
+    """How many shares of a stock the portfolio holds.
+
+    Zero shares is valid: it is how the portfolio knows the price of a stock it
+    aims to hold but doesn't own yet. Holdings may have any number of decimals.
+    """
+
+    stock: Stock
+    shares: Decimal
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "shares", _to_decimal("shares", self.shares))
+        if self.shares < 0:
+            raise ValueError(f"shares of {self.stock.ticker} must be >= 0 (no shorting)")
+
+
+class Side(Enum):
+    BUY = "BUY"
+    SELL = "SELL"
+
+
+@dataclass(frozen=True)
+class Order:
+    """One trade. `shares` and `amount` are exact; cents appear only in str()."""
+
+    side: Side
+    ticker: str
+    shares: Decimal
+    amount: Decimal  # shares * price, exact
+
+    def __str__(self) -> str:
+        return f"{self.side.value} {self.shares} {self.ticker} (${_cents(self.amount)})"
+
+
+@dataclass(frozen=True)
+class RebalancePlan:
+    """The result of a rebalance: the orders to run and the cash left over.
+
+    Orders come sells first (they fund the buys), then buys, each group sorted
+    by ticker. leftover_cash = sells + cash - buys, and it is always >= 0.
+    """
+
+    orders: tuple[Order, ...]
+    leftover_cash: Decimal
+
+    def __str__(self) -> str:
+        lines = [str(order) for order in self.orders]
+        lines.append(f"leftover cash: ${_cents(self.leftover_cash)}")
+        return "\n".join(lines)
+
+
+def _cents(amount: Decimal) -> Decimal:
+    """Round money to cents for display only (outside `_exact`, since it rounds)."""
+    return amount.quantize(Decimal("0.01"))  # default rounding is ROUND_HALF_EVEN
+
+
+@dataclass(frozen=True, init=False)
+class Portfolio:
+    """Positions plus a target allocation, validated once at construction.
+
+    The portfolio is immutable, so the checks below stay true for its whole
+    life and rebalance() never has to re-check them.
+    """
+
+    positions: tuple[Position, ...]
+    allocation: Mapping[str, Decimal]
+
+    def __init__(
+        self, positions: Iterable[Position], allocation: Mapping[str, Decimal | int]
+    ) -> None:
+        # A hand-written __init__ (not __post_init__) so the signature can accept
+        # any iterable and mapping while the fields declare what is stored: a
+        # tuple and a read-only mapping. Copying also means later changes by the
+        # caller can't reach in.
+        object.__setattr__(self, "positions", tuple(positions))
+        weights = {
+            ticker: _to_decimal(f"weight of {ticker}", w) for ticker, w in allocation.items()
+        }
+        object.__setattr__(self, "allocation", MappingProxyType(weights))
+        self._validate()
+
+    def _validate(self) -> None:
+        tickers = [position.stock.ticker for position in self.positions]
+        duplicates = sorted({t for t in tickers if tickers.count(t) > 1})
+        if duplicates:
+            # One position per ticker means one price per ticker.
+            raise ValueError(f"duplicate tickers in positions: {duplicates}")
+
+        if not self.allocation:
+            raise ValueError("allocation must not be empty")
+        for ticker, weight in self.allocation.items():
+            _check_ticker(ticker)
+            if weight < 0:
+                raise ValueError(f"weight of {ticker} must be >= 0, got {weight}")
+
+        # Exactly 1, no tolerance: the leftover-cash guarantee relies on the
+        # targets adding up to exactly the total value.
+        with _exact():
+            total_weight = sum(self.allocation.values(), Decimal(0))
+        if total_weight != 1:
+            raise ValueError(f"weights must add up to exactly 1, got {total_weight}")
+
+        missing = sorted(set(self.allocation) - set(tickers))
+        if missing:
+            # The price of a stock comes from its position (0 shares is fine).
+            raise ValueError(f"allocated tickers without a position: {missing}")
