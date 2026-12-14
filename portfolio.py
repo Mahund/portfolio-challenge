@@ -17,6 +17,10 @@ from decimal import Decimal, Inexact, localcontext
 from enum import Enum
 from types import MappingProxyType
 
+# Smallest tradable fraction of a share. One step costs less than a cent for any
+# price up to $10,000, so rounding to it moves each order by under a cent.
+SHARE_STEP = Decimal("0.000001")
+
 
 @contextmanager
 def _exact() -> Iterator[None]:
@@ -98,6 +102,39 @@ class Position:
 class Side(Enum):
     BUY = "BUY"
     SELL = "SELL"
+
+
+def _whole_steps(amount: Decimal, price: Decimal) -> tuple[Decimal, Decimal]:
+    """Split `amount` into whole SHARE_STEPs at `price`: (steps, exact remainder).
+
+    Why divmod: `amount / price` would round the quotient to 28 digits *before*
+    we round to a step, so a quotient just below a step boundary can become the
+    boundary and a "round down" buy would overspend. divmod returns a whole
+    number of steps and an exact remainder, so floor and ceiling are exact.
+    Callers run inside `_exact()`, which covers the multiplications around it
+    (like price * SHARE_STEP): if one can't be exact we get a ValueError
+    instead of a silently wrong answer.
+    """
+    return divmod(amount, price * SHARE_STEP)
+
+
+def shares_to_buy(amount: Decimal, price: Decimal) -> Decimal:
+    """Shares to buy with a non-negative `amount`, rounded down to a SHARE_STEP,
+    so the buy never costs more than `amount`."""
+    with _exact():
+        steps, _ = _whole_steps(amount, price)
+        return steps * SHARE_STEP
+
+
+def shares_to_sell(amount: Decimal, price: Decimal, held: Decimal) -> Decimal:
+    """Shares to sell to raise a non-negative `amount`, rounded up to a
+    SHARE_STEP so the sale raises at least `amount`, but never more than the
+    `held` shares we own."""
+    with _exact():
+        steps, remainder = _whole_steps(amount, price)
+        if remainder > 0:
+            steps += 1
+        return min(steps * SHARE_STEP, held)
 
 
 @dataclass(frozen=True)

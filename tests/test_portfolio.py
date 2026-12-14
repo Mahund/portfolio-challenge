@@ -1,8 +1,9 @@
 from decimal import Decimal as D
+from decimal import localcontext
 
 import pytest
 
-from portfolio import Portfolio, Position, Stock
+from portfolio import Portfolio, Position, Stock, shares_to_buy, shares_to_sell
 
 
 def position(ticker: str, price: str, shares: str) -> Position:
@@ -93,3 +94,42 @@ def test_accepts_thirds_written_out():
         [position("A", "1", "1"), position("B", "1", "1"), position("C", "1", "1")],
         {"A": D("0.3334"), "B": D("0.3333"), "C": D("0.3333")},
     )
+
+
+# --- Share rounding -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("amount", "price", "expected"),
+    [
+        pytest.param("600", "200", "3", id="exact amount stays exact"),
+        pytest.param("2", "3", "0.666666", id="rounds down"),
+    ],
+)
+def test_shares_to_buy(amount, price, expected):
+    assert shares_to_buy(D(amount), D(price)) == D(expected)
+
+
+@pytest.mark.parametrize(
+    ("amount", "price", "held", "expected"),
+    [
+        pytest.param("600", "100", "10", "6", id="exact amount stays exact"),
+        pytest.param("2", "3", "10", "0.666667", id="rounds up"),
+        pytest.param("2", "3", "0.6666665", "0.6666665", id="never more than held"),
+    ],
+)
+def test_shares_to_sell(amount, price, held, expected):
+    assert shares_to_sell(D(amount), D(price), D(held)) == D(expected)
+
+
+def test_adversarial_correct():
+    # A budget a hair below the cost of 0.666667 shares at $3. It has 31 digits,
+    # so `budget / price` at the default 28 digits rounds up to exactly 0.666667
+    # and a naive round-down buy would overspend by 1e-30.
+    with localcontext() as ctx:
+        ctx.prec = 100
+        budget = D("2.000001") - D("1e-30")
+
+    shares = shares_to_buy(budget, D("3"))
+
+    assert shares == D("0.666666")
