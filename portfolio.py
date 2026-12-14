@@ -197,6 +197,62 @@ class Portfolio:
         object.__setattr__(self, "allocation", MappingProxyType(weights))
         self._validate()
 
+    def total_value(self) -> Decimal:
+        """Market value of all positions at their current prices."""
+        with _exact():
+            return sum(
+                (position.shares * position.stock.current_price() for position in self.positions),
+                Decimal(0),
+            )
+
+    def rebalance(self) -> RebalancePlan:
+        """Orders that move the portfolio to its allocation. The portfolio itself
+        is not changed.
+
+        Money first, shares second: each stock's target value is total * weight,
+        and the gap to its current value becomes a buy or a sell. All math is
+        exact; the only rounding is turning each gap into whole SHARE_STEPs.
+        """
+        # Read each price once, so every step below sees the same prices even if
+        # current_price() someday comes from a live feed.
+        prices = {p.stock.ticker: p.stock.current_price() for p in self.positions}
+        held = {p.stock.ticker: p.shares for p in self.positions}
+
+        sells: list[Order] = []
+        buys: list[Order] = []
+        with _exact():
+            values = {ticker: held[ticker] * prices[ticker] for ticker in held}
+            total = sum(values.values(), Decimal(0))
+
+            for ticker in sorted(held):
+                price = prices[ticker]
+                target = total * self.allocation.get(ticker, Decimal(0))
+                gap = target - values[ticker]
+
+                if target == 0:
+                    # Not wanted at all: sell exactly what we hold, so no dust
+                    # is left behind by rounding.
+                    side, shares = Side.SELL, held[ticker]
+                elif gap > 0:
+                    side, shares = Side.BUY, shares_to_buy(gap, price)
+                elif gap < 0:
+                    side, shares = Side.SELL, shares_to_sell(-gap, price, held[ticker])
+                else:
+                    continue
+
+                if shares == 0:  # the gap is smaller than one SHARE_STEP
+                    continue
+                # Amount from the rounded shares, so it is what really gets traded.
+                order = Order(side, ticker, shares, shares * price)
+                (sells if side is Side.SELL else buys).append(order)
+
+            leftover = sum((o.amount for o in sells), Decimal(0)) - sum(
+                (o.amount for o in buys), Decimal(0)
+            )
+
+        # Sells first: their proceeds fund the buys.
+        return RebalancePlan(tuple(sells + buys), leftover)
+
     def _validate(self) -> None:
         tickers = [position.stock.ticker for position in self.positions]
         duplicates = sorted({t for t in tickers if tickers.count(t) > 1})
