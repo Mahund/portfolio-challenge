@@ -1,0 +1,10 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Personal agent setup, not part of the submission
+CLAUDE.md
+docs/agents/
