@@ -41,8 +41,8 @@ def _to_decimal(name: str, value: Decimal | int) -> Decimal:
         value = Decimal(value)
     if not isinstance(value, Decimal):
         raise TypeError(
-            f"{name} must be a Decimal built from a string, e.g. Decimal('10.5'); "
-            f"got {type(value).__name__}"
+            f"{name} must be a Decimal or an int, not {type(value).__name__} "
+            "(write decimals as strings, e.g. Decimal('10.5'))"
         )
     if not value.is_finite():
         raise ValueError(f"{name} must be a finite number, got {value}")
