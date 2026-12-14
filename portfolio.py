@@ -205,14 +205,19 @@ class Portfolio:
                 Decimal(0),
             )
 
-    def rebalance(self) -> RebalancePlan:
+    def rebalance(self, cash: Decimal | int = 0) -> RebalancePlan:
         """Orders that move the portfolio to its allocation. The portfolio itself
         is not changed.
 
-        Money first, shares second: each stock's target value is total * weight,
-        and the gap to its current value becomes a buy or a sell. All math is
-        exact; the only rounding is turning each gap into whole SHARE_STEPs.
+        `cash` is money coming in (a deposit, > 0) or going out (a withdrawal,
+        < 0) in the same rebalance. It is a parameter, not a stored balance.
+
+        Money first, shares second: each stock's target value is
+        (total + cash) * weight, and the gap to its current value becomes a buy
+        or a sell. All math is exact; the only rounding is turning each gap into
+        whole SHARE_STEPs.
         """
+        cash = _to_decimal("cash", cash)
         # Read each price once, so every step below sees the same prices even if
         # current_price() someday comes from a live feed.
         prices = {p.stock.ticker: p.stock.current_price() for p in self.positions}
@@ -223,15 +228,20 @@ class Portfolio:
         with _exact():
             values = {ticker: held[ticker] * prices[ticker] for ticker in held}
             total = sum(values.values(), Decimal(0))
+            target_total = total + cash
+            if target_total < 0:
+                raise ValueError(
+                    f"withdrawal of {-cash} is more than the portfolio value of {total}"
+                )
 
             for ticker in sorted(held):
                 price = prices[ticker]
-                target = total * self.allocation.get(ticker, Decimal(0))
+                target = target_total * self.allocation.get(ticker, Decimal(0))
                 gap = target - values[ticker]
 
                 if target == 0:
-                    # Not wanted at all: sell exactly what we hold, so no dust
-                    # is left behind by rounding.
+                    # Not wanted at all (weight 0, or withdrawing everything):
+                    # sell exactly what we hold, so rounding leaves no dust.
                     side, shares = Side.SELL, held[ticker]
                 elif gap > 0:
                     side, shares = Side.BUY, shares_to_buy(gap, price)
@@ -246,11 +256,13 @@ class Portfolio:
                 order = Order(side, ticker, shares, shares * price)
                 (sells if side is Side.SELL else buys).append(order)
 
-            leftover = sum((o.amount for o in sells), Decimal(0)) - sum(
-                (o.amount for o in buys), Decimal(0)
+            leftover = (
+                sum((o.amount for o in sells), Decimal(0))
+                + cash
+                - sum((o.amount for o in buys), Decimal(0))
             )
 
-        # Sells first: their proceeds fund the buys.
+        # Sells first: their proceeds (plus any deposit) fund the buys.
         return RebalancePlan(tuple(sells + buys), leftover)
 
     def _validate(self) -> None:

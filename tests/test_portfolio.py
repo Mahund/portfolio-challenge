@@ -89,6 +89,10 @@ def test_rejects_invalid_construction(build, message):
         pytest.param(lambda: Stock("META", 100.0), id="price"),
         pytest.param(lambda: Position(Stock("META", D("100")), 1.5), id="shares"),
         pytest.param(lambda: Portfolio([position("META", "100", "1")], {"META": 1.0}), id="weight"),
+        pytest.param(
+            lambda: Portfolio([position("META", "100", "1")], {"META": D("1")}).rebalance(cash=1.0),
+            id="cash",
+        ),
     ],
 )
 def test_rejects_floats(build):
@@ -236,11 +240,12 @@ def test_drops_zero_orders():
 
 
 @pytest.mark.parametrize(
-    "unbalanced",
+    ("unbalanced", "cash"),
     [
         # Every case leaves leftover cash > 0, i.e. rounding changes the result.
         pytest.param(
             portfolio([("A", "3", "0"), ("B", "1", "2")], {"A": "0.5", "B": "0.5"}),
+            "0",
             id="one third of a share at $3",
         ),
         pytest.param(
@@ -248,6 +253,7 @@ def test_drops_zero_orders():
                 [("A", "3", "1"), ("B", "7", "2"), ("C", "11", "3")],
                 {"A": "0.3334", "B": "0.3333", "C": "0.3333"},
             ),
+            "0",
             id="thirds written out",
         ),
         pytest.param(
@@ -255,6 +261,7 @@ def test_drops_zero_orders():
                 [("A", "123.45", "1.5"), ("B", "0.07", "1000"), ("C", "9999.99", "0.01")],
                 {"A": "0.2", "B": "0.3", "C": "0.5"},
             ),
+            "0",
             id="awkward prices",
         ),
         pytest.param(
@@ -262,12 +269,25 @@ def test_drops_zero_orders():
                 [("X", "13.37", "2.7182818"), ("A", "2.99", "1"), ("B", "41.03", "0")],
                 {"A": "0.6", "B": "0.4"},
             ),
+            "0",
             id="unallocated holding off the step",
+        ),
+        pytest.param(
+            portfolio([("A", "3", "0"), ("B", "1", "2")], {"A": "0.5", "B": "0.5"}),
+            "2",
+            id="deposit buys two thirds of a share at $3",
+        ),
+        pytest.param(
+            # $6, balanced. Taking out $1 means selling 1/6 of a share of each,
+            # so both sells round up while money goes out.
+            portfolio([("A", "3", "1"), ("B", "3", "1")], {"A": "0.5", "B": "0.5"}),
+            "-1",
+            id="withdrawal rounds both sells up",
         ),
     ],
 )
-def test_invariant_holds(unbalanced):
-    plan = unbalanced.rebalance()
+def test_invariant_holds(unbalanced, cash):
+    plan = unbalanced.rebalance(cash=D(cash))
 
     # Each order is off from its exact amount by less than one step of its stock.
     highest_price = max(p.stock.current_price() for p in unbalanced.positions)
@@ -285,3 +305,60 @@ def test_adversarial_raises():
 
     with pytest.raises(ValueError, match="too many digits"):
         too_precise.rebalance()
+
+
+# --- Cash -----------------------------------------------------------------------
+
+
+def meta_aapl(meta_shares: str, aapl_shares: str) -> Portfolio:
+    return portfolio(
+        [("META", "100", meta_shares), ("AAPL", "200", aapl_shares)],
+        {"META": "0.4", "AAPL": "0.6"},
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "cash", "expected"),
+    [
+        pytest.param(
+            meta_aapl("4", "3"),  # $1,000, balanced
+            "1000",
+            [Order(Side.BUY, "AAPL", D("3"), D("600")), Order(Side.BUY, "META", D("4"), D("400"))],
+            id="deposit",
+        ),
+        pytest.param(
+            meta_aapl("0", "0"),
+            "1000",
+            [Order(Side.BUY, "AAPL", D("3"), D("600")), Order(Side.BUY, "META", D("4"), D("400"))],
+            id="deposit into an empty portfolio",
+        ),
+        pytest.param(
+            meta_aapl("4", "3"),
+            "-500",
+            [
+                Order(Side.SELL, "AAPL", D("1.5"), D("300")),
+                Order(Side.SELL, "META", D("2"), D("200")),
+            ],
+            id="withdrawal",
+        ),
+        pytest.param(
+            meta_aapl("4", "3"),
+            "-1000",
+            [
+                Order(Side.SELL, "AAPL", D("3"), D("600")),
+                Order(Side.SELL, "META", D("4"), D("400")),
+            ],
+            id="withdraw exactly the total",
+        ),
+    ],
+)
+def test_cash_flows(start, cash, expected):
+    plan = start.rebalance(cash=D(cash))
+
+    assert list(plan.orders) == expected
+    assert plan.leftover_cash == 0
+
+
+def test_rejects_withdrawal_above_value():
+    with pytest.raises(ValueError, match="more than the portfolio value"):
+        meta_aapl("4", "3").rebalance(cash=D("-1000.01"))
